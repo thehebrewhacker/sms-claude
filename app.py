@@ -473,7 +473,7 @@ def sms():
     role, user = account(phone)
     if role is None and user and user["status"] == "banned":
         return twiml("")
-    if role is None and upper in {"HELP", "INFO", "?"}:
+    if role is None and upper in {"HELP", "INFO", "SUPPORT", "?"}:
         return twiml(GUEST_HELP_TEXT if allow("guest-help", 200) else "")
     if role is None:
         return twiml(stranger_reply(phone, body, our_number, user))
@@ -488,7 +488,7 @@ def sms():
     if upper in {"RESET", "NEW", "CLEAR"}:
         store.clear_history(phone)
         return twiml("Conversation cleared. What's on your mind?")
-    if upper in {"HELP", "?"}:
+    if upper in {"HELP", "INFO", "SUPPORT", "?"}:
         return twiml(HELP_TEXT + (" " + OWNER_HELP if role == "owner" else ""))
     if upper in {"MEMORY", "MY MEMORY", "WHAT DO YOU REMEMBER"}:
         memory = user.get("memory", "")

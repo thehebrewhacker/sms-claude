@@ -47,9 +47,9 @@ LAYOUT = """<!doctype html>
 </style>
 </head>
 <body>
-<nav><a href="/">Home</a><a href="/terms">Terms</a><a href="/privacy">Privacy</a></nav>
+<nav><a href="/">Home</a><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a></nav>
 {{ body|safe }}
-<footer>{{ service }} is operated by {{ owner }}{% if email %} · <a href="mailto:{{ email }}">{{ email }}</a>{% endif %}</footer>
+<footer>{{ service }} is the trade name (DBA) of {{ owner }}, a sole proprietor{% if email %} · <a href="mailto:{{ email }}">{{ email }}</a>{% endif %}</footer>
 </body>
 </html>"""
 
@@ -59,12 +59,18 @@ HOME = """
 {% if number %}<strong>{{ number }}</strong>{% else %}our number{% endif %}, it replies with an
 answer written by Claude, an AI assistant made by Anthropic. You can also call the number and talk.</p>
 
-<h2>Who can use it</h2>
-<p>The service is open to anyone who signs up for a membership{% if price %} ({{ price }}){% endif %}.
-To join, text the number above and follow the payment instructions{% if pay %}
-using the secure <a href="{{ pay }}">payment page</a>{% endif %}.
-After payment is verified, {{ owner }} will activate your phone number and you will receive
-a confirmation text. Access is not active until your number has been added.</p>
+<h2>How to sign up</h2>
+<div class="box">
+<p><strong>Text JOIN to {% if number %}{{ number }}{% else %}our number{% endif %}</strong> to sign up for a membership{% if price %} ({{ price }}){% endif %}.</p>
+<p>By texting, you agree to receive text messages from {{ service }}: a sign-up confirmation,
+a text when your membership is activated, and replies to the messages you send.
+Message frequency varies. Message and data rates may apply. Reply HELP for help or STOP to opt out.
+Texting is optional and is not required to use any other part of this site.
+See our <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
+</div>
+<p>{% if pay %}After you text, follow the secure <a href="{{ pay }}">payment page</a>. {% endif %}{{ owner }}
+activates each membership by hand. You get a confirmation text when your number is active.
+Access is not active until your number has been added.</p>
 
 <h2>How you opt in</h2>
 <p>You opt in by sending the first text message to the number yourself. The service never sends a
@@ -82,12 +88,13 @@ Text <strong>RESET</strong> to clear your conversation and start fresh.</p>
 <p class="box">You: What's a good substitute for buttermilk?<br>
 {{ service }}: Mix 1 cup of milk with 1 tablespoon of lemon juice or vinegar and let it sit for 5 minutes.</p>
 
-<p>See the <a href="/terms">Terms</a> and <a href="/privacy">Privacy Policy</a>.</p>
+<p>See the <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
 """
 
 TERMS = """
 <h1>Terms of Service</h1>
-<p>These Terms of Service apply to the {{ service }} service, operated by {{ owner }}.
+<p>These Terms of Service apply to the {{ service }} text-message program. {{ service }} is the
+trade name (DBA) of {{ owner }}, a sole proprietor, who operates it.
 By using the service, you agree to these terms.</p>
 
 <h2>The service</h2>
@@ -97,8 +104,8 @@ by Anthropic. Members may send questions, request information, and send photos f
 assistant to analyze. Features may change over time.</p>
 
 <h2>Membership and activation</h2>
-<p>The service is available to people who request membership. To sign up, text the service
-number and follow the instructions provided. {% if pay %}Any membership payment must be made
+<p>The service is available to people who request membership. To sign up, text JOIN to the
+service number{% if number %} ({{ number }}){% endif %} and follow the instructions provided. {% if pay %}Any membership payment must be made
 through the payment page or instructions provided. {% endif %}The operator verifies payment
 and activates membership manually. Sending a text or making a payment does not mean that
 access has already been activated. Access begins after the operator adds your phone number
@@ -112,8 +119,8 @@ text-message service itself.</p>
 
 <h2>Text message consent and opt-out</h2>
 <p>You opt in by voluntarily sending the first text message to the service number.
-The service sends responses to messages you initiate and service-related messages,
-such as an activation confirmation or a link you requested. It does not send marketing
+By doing so, you agree to receive text messages from {{ service }}: a sign-up confirmation,
+an activation confirmation, replies to the messages you send, and one-time links you request. It does not send marketing
 or promotional text messages.</p>
 
 <p>Message frequency varies based on how often you contact the service. You generally
@@ -150,7 +157,7 @@ because of maintenance, technical problems, AI provider outages, mobile carrier 
 or other circumstances outside the operator's control.</p>
 
 <h2>Mobile carriers</h2>
-<p>Mobile carriers are not liable for delayed or undelivered messages.</p>
+<p>Wireless carriers are not liable for delayed or undelivered messages.</p>
 
 <h2>Contact</h2>
 <p>For questions or support, contact
