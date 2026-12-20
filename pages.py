@@ -49,15 +49,21 @@ LAYOUT = """<!doctype html>
 <body>
 <nav><a href="/">Home</a><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a></nav>
 {{ body|safe }}
-<footer>{{ service }} is the trade name (DBA) of {{ owner }}, a sole proprietor{% if email %} · <a href="mailto:{{ email }}">{{ email }}</a>{% endif %}</footer>
+<footer>{{ service }} is the trade name (DBA) of {{ owner }}, a sole proprietor. An independent AI service, not affiliated with Anthropic{% if email %} · <a href="mailto:{{ email }}">{{ email }}</a>{% endif %}</footer>
 </body>
 </html>"""
 
 HOME = """
 <h1>{{ service }}</h1>
-<p>{{ service }} is a text-message assistant. When a member sends a text message to
-{% if number %}<strong>{{ number }}</strong>{% else %}our number{% endif %}, it replies with an
-answer written by Claude, an AI assistant made by Anthropic. You can also call the number and talk.</p>
+<p>{{ service }} is an AI text-message assistant run by {{ owner }}. When a member sends a text
+message to {% if number %}<strong>{{ number }}</strong>{% else %}our number{% endif %}, the assistant
+replies. You can also call the number and talk.</p>
+<p>{{ owner }} runs and controls the service: who can join, how the assistant behaves, and support.
+The replies are written by an AI model (Claude, made by Anthropic). {{ service }} is an independent
+service. It is not made, run or endorsed by Anthropic.</p>
+
+<h2>Who can join</h2>
+<p>Anyone who wants to can sign up for a membership.</p>
 
 <h2>How to sign up</h2>
 <div class="box">
@@ -98,13 +104,14 @@ trade name (DBA) of {{ owner }}, a sole proprietor, who operates it.
 By using the service, you agree to these terms.</p>
 
 <h2>The service</h2>
-<p>{{ service }} is an AI-powered assistant that allows members to send text messages
-and make phone calls to receive responses generated with Claude, an AI assistant provided
-by Anthropic. Members may send questions, request information, and send photos for the
+<p>{{ service }} is an AI-powered assistant run and controlled by {{ owner }}. Members
+send text messages and make phone calls and receive responses written by an AI model
+(Claude, provided by Anthropic). {{ service }} is an independent service and is not made,
+run or endorsed by Anthropic. Members may send questions, request information, and send photos for the
 assistant to analyze. Features may change over time.</p>
 
 <h2>Membership and activation</h2>
-<p>The service is available to people who request membership. To sign up, text JOIN to the
+<p>Anyone who wants to can request a membership. To sign up, text JOIN to the
 service number{% if number %} ({{ number }}){% endif %} and follow the instructions provided. {% if pay %}Any membership payment must be made
 through the payment page or instructions provided. The operator verifies payment
 and activates membership manually. {% else %}The operator activates each membership manually. {% endif %}Sending a text{% if pay %} or making a payment{% endif %} does not mean that
@@ -169,6 +176,9 @@ PRIVACY = """
 <p>This Privacy Policy explains how {{ service }}, the trade name (DBA) of {{ owner }},
 a sole proprietor, collects,
 uses, and shares information when you use the service.</p>
+
+<p>{{ service }} is run by {{ owner }}. It uses an AI model from Anthropic to write replies,
+but it is an independent service and is not made, run or endorsed by Anthropic.</p>
 
 <h2>Information we collect</h2>
 <p>Depending on how you use the service, we may collect and store:</p>
