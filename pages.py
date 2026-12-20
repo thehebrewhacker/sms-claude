@@ -106,8 +106,8 @@ assistant to analyze. Features may change over time.</p>
 <h2>Membership and activation</h2>
 <p>The service is available to people who request membership. To sign up, text JOIN to the
 service number{% if number %} ({{ number }}){% endif %} and follow the instructions provided. {% if pay %}Any membership payment must be made
-through the payment page or instructions provided. {% endif %}The operator verifies payment
-and activates membership manually. Sending a text or making a payment does not mean that
+through the payment page or instructions provided. The operator verifies payment
+and activates membership manually. {% else %}The operator activates each membership manually. {% endif %}Sending a text{% if pay %} or making a payment{% endif %} does not mean that
 access has already been activated. Access begins after the operator adds your phone number
 to the service.</p>
 

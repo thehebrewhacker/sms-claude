@@ -3,8 +3,9 @@
 Every phone number that texts in is its own little account, saved in the
 database (Postgres such as Neon, or SQLite for testing): its own conversation,
 its own memory of things it asked Claude to remember, and optionally its own
-connected Gmail. It's private: only numbers the owner has added (friends) reach
-Claude. Anyone else gets one short reply saying it's private.
+connected Gmail. Only members the owner has activated reach Claude. A number
+that isn't active yet gets the sign-up confirmation (by text) or a short
+"text JOIN to sign up" message (by phone).
 
 The owner manages members by texting the service number:
   ADD +15551234567 [name]   let a number in (also un-bans)
@@ -630,7 +631,7 @@ def voice():
         resp.reject()  # sounds busy, and the call isn't answered
         return voice_twiml(resp)
     if role is None:
-        say(resp, f"Sorry, {SERVICE_NAME} is a private service. If you know the owner, ask them to add your number.")
+        say(resp, f"Thanks for calling {SERVICE_NAME}. This service is for members. To sign up, text JOIN to this number.")
         resp.hangup()
         return voice_twiml(resp)
     listen(resp, "Hi, this is Claude. What's on your mind?")
