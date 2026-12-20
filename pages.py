@@ -166,7 +166,8 @@ or other circumstances outside the operator's control.</p>
 
 PRIVACY = """
 <h1>Privacy Policy</h1>
-<p>This Privacy Policy explains how {{ service }}, operated by {{ owner }}, collects,
+<p>This Privacy Policy explains how {{ service }}, the trade name (DBA) of {{ owner }},
+a sole proprietor, collects,
 uses, and shares information when you use the service.</p>
 
 <h2>Information we collect</h2>
