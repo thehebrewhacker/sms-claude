@@ -93,15 +93,24 @@ PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_UR
 NEW_SEARCH_MODELS = ("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
                      "claude-sonnet-5", "claude-sonnet-4-6")
 
+# What the assistant calls itself in chats and calls. Each person can give it their own name.
+ASSISTANT_NAME = os.environ.get("ASSISTANT_NAME", "Flip Phone AI").strip() or "Flip Phone AI"
+NAME_PROMPT = (
+    f" Your name is {ASSISTANT_NAME}, unless this person has given you another name: if they ask "
+    "to call you something else, save it with the remember tool as 'Calls me: NAME' and use that "
+    "name from then on. You are an AI assistant; if asked what powers you, say you run on Claude, "
+    "an AI model made by Anthropic. Never claim to be a human."
+)
+
 SYSTEM_PROMPT = (
-    "You are Claude, chatting with someone over text message (SMS). "
+    f"You are {ASSISTANT_NAME}, chatting with someone over text message (SMS). "
     "Keep replies short and conversational, ideally under 300 characters. "
     "Use plain text only: no markdown, bullet symbols, headers, or tables. "
     "For anything current, like news, weather, scores, prices, or hours, search the web first."
 )
 
 VOICE_SYSTEM_PROMPT = (
-    "You are Claude, talking with someone on a phone call. Your words will be read aloud "
+    f"You are {ASSISTANT_NAME}, talking with someone on a phone call. Your words will be read aloud "
     "by a text-to-speech voice. Answer in one to three short, natural spoken sentences. "
     "Never use markdown, lists, emoji, URLs, or symbols that don't read well aloud. "
     "For anything current, like news, weather, scores, prices, or hours, search the web first."
@@ -146,8 +155,8 @@ SUPPORT_TEXT = f" Support: {CONTACT_EMAIL}." if CONTACT_EMAIL else ""
 SMS_TERMS = "Msg frequency varies. Msg & data rates may apply. Reply HELP for help, STOP to opt out."
 
 HELP_TEXT = (
-    f"{SERVICE_NAME}: text anything to chat with Claude, an AI, or send a photo to ask about it. "
-    "Ask for a diagram or chart and Claude can text one back. RESET starts fresh. MEMORY shows what "
+    f"{SERVICE_NAME}: text anything to chat with {ASSISTANT_NAME}, an AI, or send a photo to ask about "
+    "it. Ask for a diagram or chart and it can text one back. RESET starts fresh. MEMORY shows what "
     "I remember, FORGET ALL clears it. CONNECT EMAIL links your Gmail. DELETE MY DATA erases "
     f"everything.{SUPPORT_TEXT} Msg frequency varies. Msg & data rates may apply. Reply STOP to opt out."
 )
@@ -518,7 +527,7 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
     system = f"{system} Right now it is {now:%A, %B %-d, %Y, %-I:%M %p} ({TIMEZONE})."
     if user.get("name"):
         system += f" This person's name is {user['name']}."
-    system += MEMORY_PROMPT
+    system += NAME_PROMPT + MEMORY_PROMPT
     memory = user.get("memory", "")
     system += (" Your saved notes about this person:\n" + memory) if memory else " You have no saved notes yet."
     tools = [search_tool(model, searches)] if WEB_SEARCH and searches else []
@@ -772,7 +781,7 @@ def voice():
         say(resp, f"Thanks for calling {SERVICE_NAME}. This service is for members. To sign up, text JOIN to this number.")
         resp.hangup()
         return voice_twiml(resp)
-    listen(resp, "Hi, this is Claude. What's on your mind?")
+    listen(resp, f"Hi, this is {ASSISTANT_NAME}. What's on your mind?")
     return voice_twiml(resp)
 
 
