@@ -42,7 +42,7 @@ from twilio.twiml.voice_response import VoiceResponse
 import gmail
 import media
 import store
-from pages import CONTACT_EMAIL, PAY_LINK, PRICE_TEXT, SERVICE_NAME, pages
+from pages import CONTACT_EMAIL, PAY_LINK, PRICE_TEXT, SERVICE_NAME, SMS_NUMBER, pages
 
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
 TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
@@ -60,6 +60,12 @@ OWNER_NUMBERS = [p for p in (store.normalize_phone(n) for n in
     p for p in (store.normalize_phone(n) for n in os.environ.get("ALLOWED_NUMBERS", "").split(",")) if p][:1]
 # The first owner number gets the "new number texted" notices.
 OWNER_NUMBER = OWNER_NUMBERS[0] if OWNER_NUMBERS else None
+# Helpers who can manage members (ADD, REMOVE, BAN, LIST, WAITING, or by asking Claude) and
+# also get the "new number texted" notices, comma-separated. Unlike the owner, they never
+# get the owner's Gmail.
+ADMIN_NUMBERS = [p for p in (store.normalize_phone(n) for n in
+                             os.environ.get("ADMIN_NUMBERS", "").split(",")) if p and p not in OWNER_NUMBERS]
+MANAGERS = ("owner", "admin")
 HISTORY_TURNS = int(os.environ.get("HISTORY_TURNS", "20"))
 # Most texts a member (not the owner) can send in 24 hours. 0 means no limit.
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "50"))
@@ -202,11 +208,17 @@ def allow(kind, per_day):
 # ---------- accounts ----------
 
 def account(phone):
-    """Return (role, user) where role is 'owner', 'member', or None for everyone else."""
+    """Return (role, user) where role is 'owner', 'admin', 'member', or None for everyone else."""
     if not phone:
         return None, None
     if phone in OWNER_NUMBERS:
         return "owner", store.ensure_user(phone, "active")
+    if phone in ADMIN_NUMBERS:
+        user = store.ensure_user(phone, "active")
+        if user["status"] != "active":
+            store.set_status(phone, "active")
+            user = store.get_user(phone)
+        return "admin", user
     user = store.get_user(phone)
     if phone in ALLOWED_NUMBERS:
         if not user or user["status"] == "pending":
@@ -250,10 +262,11 @@ def stranger_reply(phone, body, our_number, user):
     new = user is None
     if new:
         user = store.ensure_user(phone, "pending")
-        if OWNER_NUMBER and allow("owner-notice", 20):
-            send_text(OWNER_NUMBER, our_number,
-                      f"New number {phone} texted {SERVICE_NAME}: \"{body[:80]}\". "
-                      f"Reply ADD {phone} to let them in.")
+        if allow("owner-notice", 20):
+            for manager in ([OWNER_NUMBER] if OWNER_NUMBER else []) + ADMIN_NUMBERS:
+                send_text(manager, our_number,
+                          f"New number {phone} texted {SERVICE_NAME}: \"{body[:80]}\". "
+                          f"Reply ADD {phone} to let them in.")
     store.touch(phone)
     if time.time() - (user.get("last_notice") or 0) < 86400 or not allow("stranger-reply", 200):
         return ""
@@ -363,6 +376,74 @@ def forget(phone, text):
     return f"Deleted {len(notes) - len(kept)} note(s)."
 
 
+MEMBER_TOOLS = [
+    {
+        "name": "add_member",
+        "description": "Let a phone number in as a member, optionally with a name. If they already "
+                       "texted in, they get the 'you're in' text.",
+        "input_schema": {"type": "object", "properties": {
+            "phone": {"type": "string", "description": "The phone number, e.g. +15551234567"},
+            "name": {"type": "string", "description": "Optional name for this number"}},
+            "required": ["phone"]},
+    },
+    {
+        "name": "rename_member",
+        "description": "Give a number a name (or a new name) without texting them.",
+        "input_schema": {"type": "object", "properties": {
+            "phone": {"type": "string"}, "name": {"type": "string"}},
+            "required": ["phone", "name"]},
+    },
+    {
+        "name": "remove_member",
+        "description": "Take a member out. They stop getting answers.",
+        "input_schema": {"type": "object", "properties": {"phone": {"type": "string"}}, "required": ["phone"]},
+    },
+    {
+        "name": "ban_number",
+        "description": "Block a number completely: no replies, calls rejected.",
+        "input_schema": {"type": "object", "properties": {"phone": {"type": "string"}}, "required": ["phone"]},
+    },
+    {
+        "name": "list_members",
+        "description": "List active members with their names.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_waiting",
+        "description": "List numbers that texted in but haven't been added yet.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+]
+
+MEMBER_PROMPT = (
+    " This person manages the service's members. When they ask to add, name, rename, remove, "
+    "ban or list members, or see who is waiting, use the member tools. Use the exact number they "
+    "give; if a number or name is unclear, ask before acting. Say what you did in one short line."
+)
+
+
+def member_tool(name, args):
+    """Run a member-management tool for the owner or an admin, by reusing the text commands."""
+    our_number = SMS_NUMBER
+    phone_text = str(args.get("phone", "")).strip()
+    person = str(args.get("name", "")).strip()[:40]
+    if name == "list_members":
+        return owner_command("LIST", our_number)
+    if name == "list_waiting":
+        return owner_command("WAITING", our_number)
+    if name == "rename_member":
+        phone = store.normalize_phone(phone_text)
+        user = store.get_user(phone) if phone else None
+        if not user:
+            return "That number isn't in the list yet. Add it first."
+        store.set_status(phone, user["status"], person)
+        return f"Named {phone} {person}."
+    command = {"add_member": "ADD", "remove_member": "REMOVE", "ban_number": "BAN"}.get(name)
+    if not command or not phone_text:
+        return f"Unknown tool {name}."
+    return owner_command(f"{command} {phone_text} {person if command == 'ADD' else ''}".strip(), our_number)
+
+
 def make_picture(args, pictures):
     """Claude's send_picture tool: draw the SVG, keep the PNG, and remember its id for the reply."""
     if len(pictures) >= media.MAX_PICTURES_PER_REPLY:
@@ -379,6 +460,11 @@ def make_picture(args, pictures):
 def run_tool(phone, creds, name, args, request_number, pictures=None):
     if name == "send_picture" and pictures is not None:
         return make_picture(args, pictures)
+    if any(t["name"] == name for t in MEMBER_TOOLS):
+        role, _ = account(phone)
+        if role not in MANAGERS:
+            return "Only the owner or an admin can manage members."
+        return member_tool(name, args)
     if name == "remember":
         return remember(phone, args.get("note", ""))
     if name == "forget":
@@ -405,6 +491,9 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
     if pictures is not None:
         tools.append(media.SEND_PICTURE_TOOL)
         system += media.PHOTO_PROMPT + media.PICTURE_PROMPT
+    if role in MANAGERS:
+        tools += MEMBER_TOOLS
+        system += MEMBER_PROMPT
     creds = gmail.credentials_for(user, role == "owner")
     if creds:
         tools += gmail.TOOLS
@@ -491,7 +580,7 @@ def sms():
 
     if not body and not has_media:
         return twiml(HELP_TEXT)
-    if role == "owner" and body:
+    if role in MANAGERS and body:
         reply = owner_command(body, our_number)
         if reply:
             return twiml(reply)
@@ -499,7 +588,7 @@ def sms():
         store.clear_history(phone)
         return twiml("Conversation cleared. What's on your mind?")
     if upper in {"HELP", "INFO", "SUPPORT", "?"}:
-        return twiml(HELP_TEXT + (" " + OWNER_HELP if role == "owner" else ""))
+        return twiml(HELP_TEXT + (" " + OWNER_HELP if role in MANAGERS else ""))
     if upper in {"MEMORY", "MY MEMORY", "WHAT DO YOU REMEMBER"}:
         memory = user.get("memory", "")
         return twiml("What I remember:\n" + memory if memory else
@@ -660,7 +749,7 @@ def voice_reply():
         return voice_twiml(resp)
 
     digits = request.form.get("Digits", "").strip()
-    if digits and ADMIN_CODE and digits == ADMIN_CODE and role == "owner":
+    if digits and ADMIN_CODE and digits == ADMIN_CODE and role in MANAGERS:
         resp.redirect("/voice/admin", method="POST")
         return voice_twiml(resp)
     said = request.form.get("SpeechResult", "").strip()
@@ -747,7 +836,7 @@ def admin_caller():
         abort(403)
     caller = caller_number()
     role, _ = account(caller)
-    return caller if role == "owner" else None
+    return caller if role in MANAGERS else None
 
 
 def spoken_number(phone):
