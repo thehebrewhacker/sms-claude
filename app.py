@@ -156,7 +156,7 @@ app = Flask(__name__)
 app.register_blueprint(pages)
 # Remove all whitespace from the key: a space or line break picked up while pasting it
 # makes every request fail with "Connection error". Real keys never contain whitespace.
-client = anthropic.Anthropic(api_key="".join(os.environ.get("ANTHROPIC_API_KEY", "").split()), timeout=60)
+client = anthropic.Anthropic(api_key="".join(os.environ.get("ANTHROPIC_API_KEY", "").split()), timeout=180)
 
 _db_ready = False
 _db_lock = threading.Lock()
@@ -411,6 +411,7 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
         system += gmail.PROMPT
     messages = list(history)
     text = []
+    cut_off = False
     for _ in range(10):
         response = client.messages.create(
             model=model,
@@ -432,8 +433,16 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
             ]})
         # A long web search can pause partway; send it back so Claude can finish.
         elif response.stop_reason != "pause_turn":
+            cut_off = response.stop_reason == "max_tokens"
             break
-    return "".join(text).strip() or ("" if pictures else "(Claude had no reply.)")
+    reply = "".join(text).strip()
+    if reply or pictures:
+        return reply
+    if cut_off:
+        # The reply (usually a big drawing) ran past the length limit before it finished.
+        app.logger.warning("Claude's reply hit max_tokens (%d) with nothing to send", max_tokens)
+        return "Sorry, that came out too big to send. Try asking for something simpler."
+    return "(Claude had no reply.)"
 
 
 # ---------- texts ----------
@@ -556,7 +565,8 @@ def answer_text(phone, user, role, body, form=None, base=""):
     history = store.load_history(phone, HISTORY_TURNS) + [{"role": "user", "content": content}]
     pictures = []
     try:
-        reply = ask_claude(phone, user, role, history, pictures=pictures)
+        # Drawings are written as SVG, which needs far more room than a text reply.
+        reply = ask_claude(phone, user, role, history, max_tokens=8000, pictures=pictures)
     except anthropic.APIError as e:
         app.logger.error("Claude API error: %s (cause: %s)", e, type(e.__cause__).__name__)
         return "Sorry, I couldn't reach Claude just now. Please try again in a minute.", []
