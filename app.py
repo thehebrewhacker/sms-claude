@@ -14,6 +14,16 @@ The owner manages members by texting the service number:
   LIST                      see who's in
   WAITING                   see numbers that texted but aren't in yet
   FEATURE: idea             email a feature request to the owner's Gmail (owner and admins)
+  ADMIN +15551234567 [name] make a number an admin (owner and admins)
+  UNADMIN +15551234567      take admin away (admins set in Render stay until changed there)
+  ADMINS                    see who's an admin
+
+Texting the temporary admin code (the TEMP_ADMIN_CODE setting in Render) from any number makes
+that number an admin for 2 minutes, and the owner and admins get a text saying so.
+
+When a member texts or says something inappropriate (swearing, slurs, sexual stuff, or asking
+about unsafe things), the owner and admins get a text saying that member got flagged. The
+message itself isn't sent to them.
 
 On a call, the owner can press 8 five times (88888) while Claude is listening to
 open a keypad admin menu: add, ban, or hear the member and waiting lists.
@@ -26,6 +36,7 @@ Pictures work both ways (see media.py): photos texted in are shown to Claude, an
 Claude can text back simple pictures it draws as SVG, served from /media/<id>.png.
 """
 
+import hmac
 import os
 import re
 import threading
@@ -79,6 +90,15 @@ VOICE_NAME = os.environ.get("VOICE_NAME", "Polly.Joanna-Neural")
 VOICE_RATE = os.environ.get("VOICE_RATE", "120%").strip()
 # Keys the owner presses during a call to open the admin menu.
 ADMIN_CODE = os.environ.get("ADMIN_CODE", "88888").strip()
+# Texting this code from any number makes that number an admin for TEMP_ADMIN_MINUTES.
+# It lives only in Render's settings, never in this public code. Unset (or under 6 digits) = off.
+TEMP_ADMIN_CODE = re.sub(r"\D", "", os.environ.get("TEMP_ADMIN_CODE", ""))
+if len(TEMP_ADMIN_CODE) < 6:
+    TEMP_ADMIN_CODE = ""
+TEMP_ADMIN_MINUTES = float(os.environ.get("TEMP_ADMIN_MINUTES", "2"))
+# Wrong tries at the code before it stops working: per number per day, and for everyone per day.
+TEMP_CODE_TRIES_PER_NUMBER = 5
+TEMP_CODE_TRIES_PER_DAY = 30
 # Speech recognition model for calls. Other options: deepgram_nova-3, phone_call, googlev2_chirp_3.
 SPEECH_MODEL = os.environ.get("SPEECH_MODEL", "googlev2_telephony").strip()
 # Seconds of silence before your turn ends, or "auto" for the first pause.
@@ -165,7 +185,8 @@ GUEST_HELP_TEXT = (
     f"{SERVICE_NAME}: an AI assistant by text for members.{SUPPORT_TEXT} "
     "Msg frequency varies. Msg & data rates may apply. Reply STOP to opt out."
 )
-OWNER_HELP = ("Owner: ADD +15551234567 [name], REMOVE +15551234567, BAN +15551234567, LIST, WAITING. "
+OWNER_HELP = ("Admin: ADD +15551234567 [name], REMOVE +15551234567, BAN +15551234567, LIST, WAITING. "
+              "ADMIN +15551234567 makes an admin, UNADMIN +15551234567 takes it away, ADMINS lists them. "
               "FEATURE: your idea emails a feature request to the owner. "
               f"On a call, press {ADMIN_CODE} for the keypad admin menu.")
 # Feature requests texted in by the owner or an admin are emailed to the owner's Gmail with
@@ -223,18 +244,41 @@ def allow(kind, per_day):
 
 # ---------- accounts ----------
 
+_temp_admins = {}  # phone -> time its temporary admin ends (one worker, so memory is enough)
+_temp_lock = threading.Lock()
+
+
+def temp_admin_until(phone):
+    """When this number's temporary admin ends, or 0 if it isn't one right now."""
+    with _temp_lock:
+        until = _temp_admins.get(phone, 0)
+        if until and until <= time.time():
+            del _temp_admins[phone]
+            until = 0
+        return until
+
+
+def is_permanent_admin(phone):
+    return phone in ADMIN_NUMBERS or store.is_admin(phone)
+
+
 def account(phone):
-    """Return (role, user) where role is 'owner', 'admin', 'member', or None for everyone else."""
+    """Return (role, user) where role is 'owner', 'admin', 'member', or None for everyone else.
+    Temporary admins (who texted the code) are 'admin' until their time runs out."""
     if not phone:
         return None, None
     if phone in OWNER_NUMBERS:
         return "owner", store.ensure_user(phone, "active")
-    if phone in ADMIN_NUMBERS:
+    if is_permanent_admin(phone):
         user = store.ensure_user(phone, "active")
         if user["status"] != "active":
             store.set_status(phone, "active")
             user = store.get_user(phone)
         return "admin", user
+    if temp_admin_until(phone):
+        user = store.ensure_user(phone, "pending")
+        if user["status"] != "banned":
+            return "admin", user
     user = store.get_user(phone)
     if phone in ALLOWED_NUMBERS:
         if not user or user["status"] == "pending":
@@ -268,6 +312,116 @@ def send_text(to, from_, body, media_urls=None):
         return False
 
 
+def alert_numbers(skip=()):
+    """Who gets heads-up texts: the owner's first number and every permanent admin. Admins added
+    by text only get them once they've texted the service themselves (that's their opt-in)."""
+    texted_admins = [p for p, _ in store.list_admins() if (store.get_user(p) or {}).get("last_seen")]
+    numbers = ([OWNER_NUMBER] if OWNER_NUMBER else []) + ADMIN_NUMBERS + texted_admins
+    skip = {skip} if isinstance(skip, str) else set(skip or ())
+    seen = []
+    for n in numbers:
+        if n and n not in skip and n not in seen:
+            seen.append(n)
+    return seen
+
+
+def notify_managers(text, our_number, skip=()):
+    for number in alert_numbers(skip):
+        send_text(number, our_number or SMS_NUMBER, text)
+
+
+def describe(phone):
+    name = ((store.get_user(phone) or {}).get("name") or "").strip()
+    return f"{name} ({phone})" if name else phone
+
+
+def clock(ts):
+    return datetime.fromtimestamp(ts, ZoneInfo(TIMEZONE)).strftime("%-I:%M %p")
+
+
+def temp_code_check(phone, body, role, user, our_number):
+    """If the text is the temporary admin code, make this number an admin for a couple of minutes.
+    Returns a reply, or None to handle the text as usual (wrong guesses are counted quietly)."""
+    if not TEMP_ADMIN_CODE or not phone:
+        return None
+    digits = re.sub(r"[\s\-.]", "", body)
+    if not digits.isdigit() or len(digits) < 4:
+        return None
+    day = int(time.time() // 86400)
+    with _counters_lock:
+        mine = _counters.get((f"temp-code-miss:{phone}", day), 0)
+        everyone = _counters.get(("temp-code-miss", day), 0)
+    if mine >= TEMP_CODE_TRIES_PER_NUMBER or everyone >= TEMP_CODE_TRIES_PER_DAY:
+        return None  # locked for today: the right code is treated like any other text
+    if not hmac.compare_digest(digits.encode(), TEMP_ADMIN_CODE.encode()):
+        allow(f"temp-code-miss:{phone}", 10 ** 6)
+        if not allow("temp-code-miss", TEMP_CODE_TRIES_PER_DAY - 1):
+            notify_managers(f"{SERVICE_NAME}: too many wrong tries at the temporary admin code today, "
+                            "so it's switched off until tomorrow.", our_number)
+        return None
+    if role == "owner" or (role == "admin" and not temp_admin_until(phone)):
+        return "You're already an admin, so that code doesn't change anything."
+    if user and user.get("status") == "banned":
+        return None
+    until = time.time() + TEMP_ADMIN_MINUTES * 60
+    with _temp_lock:
+        _temp_admins[phone] = until
+    store.ensure_user(phone, "pending")
+    notify_managers(f"{SERVICE_NAME}: heads-up, {describe(phone)} used the temporary admin code. "
+                    f"They're an admin until {clock(until)}. Text UNADMIN {phone} to end it now.",
+                    our_number, skip=phone)
+    return (f"Admin mode is on until {clock(until)}. Text HELP to see the admin commands, "
+            "or just ask in plain words.")
+
+
+# ---------- flagged messages ----------
+
+# Common swear words, matched as whole words. Claude also flags slurs, sexual stuff and unsafe
+# requests with its flag_for_admins tool, so this list only has to catch plain swearing.
+FLAG_RE = re.compile(
+    r"\b(f+u+c+k+\w*|f+u+k+\w*|motherf\w*|sh[i1]+t+\w*|bullsh\w*|b[i1]+tch\w*|assholes?|"
+    r"dickheads?|dicks?|cocks?|puss(y|ies)|cunts?|bastards?|wtf|stfu|porn\w*|nudes?)\b",
+    re.IGNORECASE)
+
+FLAG_TOOL = {
+    "name": "flag_for_admins",
+    "description": "Tell this service's admins that this person got flagged. It tells them only who "
+                   "was flagged, never what was said. Use it when the person swears, uses slurs, sends "
+                   "or asks for sexual content, or asks about something inappropriate or unsafe.",
+    "input_schema": {"type": "object", "properties": {}},
+}
+FLAG_PROMPT = (
+    " If this person swears, uses slurs, sends or asks for sexual content, or asks about something "
+    "inappropriate or unsafe, call flag_for_admins once. It only tells the admins that this person was "
+    "flagged, not what they said. Then reply as you normally would."
+)
+
+
+def flag_person(flag):
+    """Text the owner and admins that this person got flagged (without the message). Once per message."""
+    if not flag or flag.get("sent"):
+        return "Already flagged."
+    flag["sent"] = True
+    phone = flag["phone"]
+    if not allow(f"flag:{phone}", 5) or not allow("flag-alerts", 100):
+        return "Flagged."  # enough alerts about this number today
+    notify_managers(f"{SERVICE_NAME}: {describe(phone)} got flagged for an inappropriate message.",
+                    flag.get("our_number"), skip=phone)
+    app.logger.info("Flagged %s", phone)
+    return "Flagged. The admins were told this person was flagged."
+
+
+def new_flag(phone, role, our_number, text):
+    """Flag state for one message. Plain swearing is flagged right away; Claude can flag the rest.
+    Owners and admins are never flagged."""
+    if role in MANAGERS:
+        return None
+    flag = {"phone": phone, "our_number": our_number, "sent": False}
+    if text and FLAG_RE.search(text):
+        flag_person(flag)
+    return flag
+
+
 def public_base():
     """The app's public https address, for links and picture URLs. Call inside a request."""
     return PUBLIC_URL or request.url_root.rstrip("/").replace("http://", "https://", 1)
@@ -294,10 +448,23 @@ def stranger_reply(phone, body, our_number, user):
     return f"{text} {SMS_TERMS}"
 
 
-def owner_command(body, our_number):
-    """Handle ADD / REMOVE / LIST from the owner. Returns a reply, or None if it isn't a command."""
+def admin_list():
+    lines = [f"{p} (owner)" for p in OWNER_NUMBERS[:1]]
+    lines += [f"{describe(p)} (set in Render)" for p in ADMIN_NUMBERS]
+    lines += [describe(p) for p, _ in store.list_admins() if p not in ADMIN_NUMBERS]
+    with _temp_lock:
+        temps = [(p, u) for p, u in _temp_admins.items() if u > time.time()]
+    lines += [f"{describe(p)} (temporary, until {clock(u)})" for p, u in temps]
+    return "Admins:\n" + "\n".join(lines)
+
+
+def owner_command(body, our_number, role="owner", actor=None):
+    """Handle ADD / REMOVE / BAN / LIST / WAITING / ADMIN / UNADMIN / ADMINS from the owner or an admin.
+    Returns a reply, or None if it isn't a command."""
     words = body.split()
     command = words[0].upper() if words else ""
+    if command == "ADMINS" and len(words) == 1:
+        return admin_list()
     if command == "LIST" and len(words) == 1:
         members = store.list_users("active")
         others = [(p, n) for p, n in members if p not in OWNER_NUMBERS]
@@ -310,7 +477,7 @@ def owner_command(body, our_number):
         if not waiting:
             return "Nobody is waiting."
         return "Texted but not added yet:\n" + "\n".join(p for p, _ in waiting) + "\nReply ADD +1... to add one."
-    if command not in {"ADD", "REMOVE", "BAN"} or len(words) < 2:
+    if command not in {"ADD", "REMOVE", "BAN", "ADMIN", "UNADMIN"} or len(words) < 2:
         return None
     # The number may be typed with spaces, like "ADD +1 555 123 4567 Sam".
     end = 1
@@ -320,8 +487,21 @@ def owner_command(body, our_number):
     if not phone:
         return f"I couldn't read that number. Try: {command} +15551234567"
     if phone in OWNER_NUMBERS:
-        return "That's your own number; it's always allowed."
+        return "That's the owner's number; it's always allowed."
     name = " ".join(rest)[:40]
+    if command == "ADMIN":
+        return make_admin(phone, name, our_number, actor)
+    if command == "UNADMIN":
+        return unmake_admin(phone, our_number, actor)
+    if command in {"REMOVE", "BAN"} and is_permanent_admin(phone):
+        if role != "owner":
+            return f"{phone} is an admin. Only the owner can remove or ban an admin."
+        if phone in ADMIN_NUMBERS:
+            return f"{phone} is an admin set in Render (ADMIN_NUMBERS). Take it out there first."
+        store.remove_admin(phone)  # the owner is taking them out, so admin goes too
+    if command in {"REMOVE", "BAN"}:
+        with _temp_lock:
+            _temp_admins.pop(phone, None)
     if command == "ADD":
         welcomed = add_member(phone, name, our_number)
         return f"Added {phone}{' (' + name + ')' if name else ''}." + (" I texted them." if welcomed else "")
@@ -333,6 +513,38 @@ def owner_command(body, our_number):
         return f"{phone} isn't a member."
     store.set_status(phone, "removed")
     return f"Removed {phone}. Their saved chats stay until they text DELETE MY DATA."
+
+
+def make_admin(phone, name, our_number, actor):
+    """Make a number a permanent admin (it's also let in as a member)."""
+    if is_permanent_admin(phone):
+        return f"{phone} is already an admin."
+    before = store.get_user(phone)
+    store.set_status(phone, "active", name or (before or {}).get("name", ""))
+    store.add_admin(phone, actor or "")
+    with _temp_lock:
+        _temp_admins.pop(phone, None)
+    texted = False
+    if before and before.get("last_seen") and before.get("status") != "banned":
+        texted = send_text(phone, our_number,
+                           f"{SERVICE_NAME}: you're now an admin. Text HELP to see the admin commands. "
+                           f"{SMS_TERMS}")
+    who = describe(actor) if actor else "Someone"
+    notify_managers(f"{SERVICE_NAME}: {who} made {describe(phone)} an admin.", our_number, skip=(actor, phone))
+    return f"Made {describe(phone)} an admin." + (" I texted them." if texted else "")
+
+
+def unmake_admin(phone, our_number, actor):
+    if phone in ADMIN_NUMBERS:
+        return f"{phone} is an admin set in Render (ADMIN_NUMBERS). Take it out there to remove them."
+    with _temp_lock:
+        was_temp = _temp_admins.pop(phone, None)
+    if store.remove_admin(phone) or was_temp:
+        who = describe(actor) if actor else "Someone"
+        notify_managers(f"{SERVICE_NAME}: {who} took admin away from {describe(phone)}.", our_number,
+                        skip=(actor, phone))
+        return f"{describe(phone)} isn't an admin anymore. They're still a member if they were one."
+    return f"{phone} isn't an admin."
 
 
 def feature_request(phone, role, user, body):
@@ -457,16 +669,32 @@ MEMBER_TOOLS = [
         "description": "List numbers that texted in but haven't been added yet.",
         "input_schema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "add_admin",
+        "description": "Make a phone number an admin (it's also let in as a member), optionally with a name.",
+        "input_schema": {"type": "object", "properties": {
+            "phone": {"type": "string"}, "name": {"type": "string"}}, "required": ["phone"]},
+    },
+    {
+        "name": "remove_admin",
+        "description": "Take admin away from a number. It stays a member.",
+        "input_schema": {"type": "object", "properties": {"phone": {"type": "string"}}, "required": ["phone"]},
+    },
+    {
+        "name": "list_admins",
+        "description": "List the owner and admins, including temporary admins.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
 ]
 
 MEMBER_PROMPT = (
     " This person manages the service's members. When they ask to add, name, rename, remove, "
-    "ban or list members, or see who is waiting, use the member tools. Use the exact number they "
+    "ban or list members, see who is waiting, or add, remove or list admins, use the member tools. Use the exact number they "
     "give; if a number or name is unclear, ask before acting. Say what you did in one short line."
 )
 
 
-def member_tool(name, args):
+def member_tool(name, args, role="owner", actor=None):
     """Run a member-management tool for the owner or an admin, by reusing the text commands."""
     our_number = SMS_NUMBER
     phone_text = str(args.get("phone", "")).strip()
@@ -475,6 +703,8 @@ def member_tool(name, args):
         return owner_command("LIST", our_number)
     if name == "list_waiting":
         return owner_command("WAITING", our_number)
+    if name == "list_admins":
+        return admin_list()
     if name == "rename_member":
         phone = store.normalize_phone(phone_text)
         user = store.get_user(phone) if phone else None
@@ -482,10 +712,12 @@ def member_tool(name, args):
             return "That number isn't in the list yet. Add it first."
         store.set_status(phone, user["status"], person)
         return f"Named {phone} {person}."
-    command = {"add_member": "ADD", "remove_member": "REMOVE", "ban_number": "BAN"}.get(name)
+    command = {"add_member": "ADD", "remove_member": "REMOVE", "ban_number": "BAN",
+               "add_admin": "ADMIN", "remove_admin": "UNADMIN"}.get(name)
     if not command or not phone_text:
         return f"Unknown tool {name}."
-    return owner_command(f"{command} {phone_text} {person if command == 'ADD' else ''}".strip(), our_number)
+    named = person if command in {"ADD", "ADMIN"} else ""
+    return owner_command(f"{command} {phone_text} {named}".strip(), our_number, role, actor)
 
 
 def make_picture(args, pictures):
@@ -501,14 +733,16 @@ def make_picture(args, pictures):
     return "Picture ready. It will be attached to your text reply, so just write a short message to go with it."
 
 
-def run_tool(phone, creds, name, args, request_number, pictures=None):
+def run_tool(phone, creds, name, args, request_number, pictures=None, flag=None):
     if name == "send_picture" and pictures is not None:
         return make_picture(args, pictures)
+    if name == FLAG_TOOL["name"]:
+        return flag_person(flag) if flag else "Not needed."
     if any(t["name"] == name for t in MEMBER_TOOLS):
         role, _ = account(phone)
         if role not in MANAGERS:
             return "Only the owner or an admin can manage members."
-        return member_tool(name, args)
+        return member_tool(name, args, role, phone)
     if name == "remember":
         return remember(phone, args.get("note", ""))
     if name == "forget":
@@ -519,7 +753,7 @@ def run_tool(phone, creds, name, args, request_number, pictures=None):
 
 
 def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_PROMPT,
-               max_tokens=1200, searches=3, pictures=None):
+               max_tokens=1200, searches=3, pictures=None, flag=None):
     """Ask Claude for a reply. Pass a list as pictures to let Claude draw pictures for a text;
     the ones it makes are added to that list as {"id", "caption"}."""
     request_number = gmail.new_request()
@@ -538,6 +772,9 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
     if role in MANAGERS:
         tools += MEMBER_TOOLS
         system += MEMBER_PROMPT
+    elif flag is not None:
+        tools.append(FLAG_TOOL)
+        system += FLAG_PROMPT
     creds = gmail.credentials_for(user, role == "owner")
     if creds:
         tools += gmail.TOOLS
@@ -561,7 +798,7 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
             text = []
             messages.append({"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": block.id,
-                 "content": run_tool(phone, creds, block.name, block.input, request_number, pictures)}
+                 "content": run_tool(phone, creds, block.name, block.input, request_number, pictures, flag)}
                 for block in response.content if block.type == "tool_use"
             ]})
         # A long web search can pause partway; send it back so Claude can finish.
@@ -616,6 +853,10 @@ def sms():
     role, user = account(phone)
     if role is None and user and user["status"] == "banned":
         return twiml("")
+    if body and not has_media:
+        reply = temp_code_check(phone, body, role, user, our_number)
+        if reply:
+            return twiml(reply)
     if role is None and upper in {"HELP", "INFO", "SUPPORT", "?"}:
         return twiml(GUEST_HELP_TEXT if allow("guest-help", 200) else "")
     if role is None:
@@ -625,7 +866,7 @@ def sms():
     if not body and not has_media:
         return twiml(HELP_TEXT)
     if role in MANAGERS and body:
-        reply = owner_command(body, our_number)
+        reply = owner_command(body, our_number, role, phone)
         if reply:
             return twiml(reply)
     if body:
@@ -664,7 +905,7 @@ def sms():
     form = {k: v for k, v in request.form.items() if k == "NumMedia" or k.startswith("Media")}
     base = public_base()
     if not TWILIO_ACCOUNT_SID:
-        reply, picture_urls = answer_text(phone, user, role, body, form, base)
+        reply, picture_urls = answer_text(phone, user, role, body, form, base, our_number)
         return twiml(reply, picture_urls)
     # Reply in the background and text the answer when it's ready.
     threading.Thread(target=send_text_reply, args=(phone, user, role, our_number, body, form, base),
@@ -694,8 +935,9 @@ def user_turn(body, form):
     return photos + [{"type": "text", "text": text}], saved.strip()
 
 
-def answer_text(phone, user, role, body, form=None, base=""):
+def answer_text(phone, user, role, body, form=None, base="", our_number=""):
     """Returns (reply text, list of picture URLs to attach)."""
+    flag = new_flag(phone, role, our_number, body)
     content, saved = user_turn(body, form or {})
     if content is None:
         return saved, []
@@ -703,7 +945,7 @@ def answer_text(phone, user, role, body, form=None, base=""):
     pictures = []
     try:
         # Drawings are written as SVG, which needs far more room than a text reply.
-        reply = ask_claude(phone, user, role, history, max_tokens=8000, pictures=pictures)
+        reply = ask_claude(phone, user, role, history, max_tokens=8000, pictures=pictures, flag=flag)
     except anthropic.APIError as e:
         app.logger.error("Claude API error: %s (cause: %s)", e, type(e.__cause__).__name__)
         return "Sorry, I couldn't reach Claude just now. Please try again in a minute.", []
@@ -716,7 +958,7 @@ def answer_text(phone, user, role, body, form=None, base=""):
 
 def send_text_reply(phone, user, role, our_number, body, form=None, base=""):
     try:
-        reply, picture_urls = answer_text(phone, user, role, body, form, base)
+        reply, picture_urls = answer_text(phone, user, role, body, form, base, our_number)
     except Exception as e:
         app.logger.exception("Couldn't answer: %s", e)
         reply, picture_urls = "Sorry, something went wrong. Please try again.", []
@@ -814,7 +1056,8 @@ def voice_reply():
     job = {"done": threading.Event(), "reply": None, "started": time.monotonic()}
     with calls_lock:
         calls[call] = job
-    threading.Thread(target=answer_call, args=(caller, user, role, call, said, job), daemon=True).start()
+    threading.Thread(target=answer_call, args=(caller, user, role, call, said, job, request.form.get("To", "")),
+                     daemon=True).start()
     # Most answers are ready in a few seconds; if not, let the caller know and keep waiting.
     if job["done"].wait(6):
         return speak_reply(resp, call)
@@ -827,12 +1070,13 @@ calls = {}
 calls_lock = threading.Lock()
 
 
-def answer_call(caller, user, role, call, said, job):
+def answer_call(caller, user, role, call, said, job, our_number=""):
     key = f"call:{caller}:{call}"
     history = store.load_history(key, HISTORY_TURNS) + [{"role": "user", "content": said}]
     try:
+        flag = new_flag(caller, role, our_number, said)
         job["reply"] = ask_claude(caller, user, role, history, model=VOICE_MODEL,
-                                  system=VOICE_SYSTEM_PROMPT, max_tokens=800)
+                                  system=VOICE_SYSTEM_PROMPT, max_tokens=800, flag=flag)
         store.save_message(key, "user", said)
         store.save_message(key, "assistant", job["reply"])
     except anthropic.APIError as e:

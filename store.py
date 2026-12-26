@@ -58,6 +58,11 @@ SCHEMA = [
         content_type TEXT NOT NULL,
         expires_at DOUBLE PRECISION NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS admins (
+        phone TEXT PRIMARY KEY,
+        added_by TEXT NOT NULL DEFAULT '',
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
 ]
 
 
@@ -166,6 +171,27 @@ def delete_user_data(phone):
     _run("DELETE FROM messages WHERE phone = ? OR phone LIKE ?", (phone, f"call:{phone}:%"))
     _run("DELETE FROM link_tokens WHERE phone = ?", (phone,))
     _run("UPDATE users SET memory = '', gmail_address = '', gmail_secret = '' WHERE phone = ?", (phone,))
+
+
+# ---------- admins added by text (on top of the ADMIN_NUMBERS setting) ----------
+
+def add_admin(phone, added_by=""):
+    _run("INSERT INTO admins (phone, added_by, created_at) VALUES (?, ?, ?) ON CONFLICT (phone) DO NOTHING",
+         (phone, added_by, time.time()))
+
+
+def remove_admin(phone):
+    return _run("DELETE FROM admins WHERE phone = ?", (phone,))
+
+
+def is_admin(phone):
+    return bool(_run("SELECT 1 FROM admins WHERE phone = ?", (phone,), "one"))
+
+
+def list_admins():
+    rows = _run("SELECT a.phone, COALESCE(u.name, '') FROM admins a LEFT JOIN users u ON u.phone = a.phone "
+                "ORDER BY a.created_at", (), "all")
+    return [(p, n) for p, n in rows]
 
 
 # ---------- chat history ----------

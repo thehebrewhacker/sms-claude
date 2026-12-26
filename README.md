@@ -34,6 +34,13 @@ Until a number is activated, Claude doesn't answer it.
 | `LIST` | Shows active members. |
 | `WAITING` | Shows numbers that signed up but aren't activated yet. |
 | `FEATURE: your idea` | Emails a feature request to your own Gmail (`GMAIL_ADDRESS`) with the subject `Claude SMS feature request`, saying who sent it and when. Admins can use it too; members get "Only the owner and admins can send feature requests." |
+| `ADMIN +15551234567 Dana` | Makes that number an admin (and a member). Admins can do everything in this table, including adding more admins. You and the other admins get a text saying who added whom. |
+| `UNADMIN +15551234567` | Takes admin away (they stay a member). Admins set in Render's `ADMIN_NUMBERS` can only be removed there. |
+| `ADMINS` | Lists the owner, admins and any temporary admins. |
+
+**Temporary admin code:** set `TEMP_ADMIN_CODE` in Render to a code of at least 6 digits (it never goes in this public code). Any number that texts exactly that code becomes an admin for 2 minutes (`TEMP_ADMIN_MINUTES`). You and the admins get a text each time it's used, and `UNADMIN +1...` ends it early. After 5 wrong digit-only tries from one number in a day, or 30 from everyone, the code stops working until the next day. Leave `TEMP_ADMIN_CODE` unset to turn this off.
+
+**Flagged messages:** when a member texts or says swear words or slurs, sexual stuff, or asks about something inappropriate or unsafe, you and the admins get a text like "Sam (+15551234567) got flagged for an inappropriate message." The message itself isn't sent. Plain swearing is caught by a word list; Claude flags the rest. At most 5 alerts per member per day. The Terms and Privacy pages say this.
 
 **On a phone call (operator only):** press 8 five times (`88888`) while Claude is listening (after it finishes talking). That opens the admin menu: 1 to add a number, 2 to ban one, 3 to hear your members, 4 to hear numbers waiting to join, star to go back to Claude. Type the number on the keypad and press pound; Claude reads it back and you press 1 to confirm. For anyone else, `88888` does nothing.
 
@@ -97,6 +104,8 @@ Old conversations from the first version aren't copied over (they were lost on e
 | `VOICE_MODEL`, `VOICE_NAME` | Sonnet 5.5, `Polly.Joanna-Neural` | For phone calls. |
 | `VOICE_RATE` | `120%` | How fast the call voice talks. `100%` is normal speed; try `110%` to `130%`. |
 | `ADMIN_CODE` | `88888` | Keys that open the admin menu on a call. |
+| `TEMP_ADMIN_CODE` | (off) | Texting this code (6+ digits) makes any number an admin for 2 minutes. Keep it only in Render. |
+| `TEMP_ADMIN_MINUTES` | `2` | How long a temporary admin lasts. |
 | `WEB_SEARCH` | `on` | `off` stops web searches (each costs about a cent). |
 | `TIMEZONE` | `America/New_York` | So Claude knows the local date and time. |
 | `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD` | none | Your own Gmail. Only your number uses these; members connect their own with `CONNECT EMAIL`. |

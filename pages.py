@@ -158,6 +158,12 @@ high-stakes decisions. In an emergency, contact the appropriate emergency servic
 unwanted messages, or to interfere with the service or its systems. Access may be
 suspended or removed if the service is misused.</p>
 
+<p>Messages that contain swear words or slurs, include or ask for sexual content, or ask
+about inappropriate or unsafe topics may be flagged automatically. When a message is flagged,
+{{ owner }} and the service's admins get a text saying that your number was flagged. They are
+not sent what you wrote. They may suspend or remove access. See the
+<a href="/privacy">Privacy Policy</a>.</p>
+
 <h2>Availability</h2>
 <p>The service is provided on an as-available basis. Replies may be delayed or unavailable
 because of maintenance, technical problems, AI provider outages, mobile carrier issues,
@@ -198,7 +204,16 @@ associated with other phone numbers.</p>
 <h2>How we use information</h2>
 <p>We use this information to operate the service, identify members, respond to messages
 and calls, maintain conversation context, provide requested features, manage Gmail
-connections, provide customer support, and protect the service from misuse.</p>
+connections, provide customer support, and protect the service from misuse, including
+telling {{ owner }} and the admins when a message is flagged, as described below.</p>
+
+<h2>Admins and flagged messages</h2>
+<p>{{ owner }} may choose admins to help run the service. Admins can see the phone numbers
+and names of members and of numbers waiting to join, and can add, remove or ban members.</p>
+<p>If a message you send by text, or something you say on a call, contains swear words or
+slurs, includes or asks for sexual content, or asks about something inappropriate or unsafe,
+the service may automatically text {{ owner }} and the admins that your phone number (and the
+name on your account, if there is one) was flagged. The message itself is not sent to them.</p>
 
 <h2>Service providers</h2>
 <p>To provide the service, certain information may be processed by third-party providers:</p>
@@ -217,7 +232,8 @@ their own applicable privacy policies and terms.</p>
 
 <h2>Sharing and mobile information</h2>
 <p>We do not sell your personal information. We do not share mobile information with
-third parties or affiliates for their marketing or promotional purposes.</p>
+third parties or affiliates for their marketing or promotional purposes. Flag notices and
+member lists go only to {{ owner }} and the service's admins, as described above.</p>
 
 <p><strong>All the above categories exclude text messaging originator opt-in data and
 consent; this information won’t be shared with any third parties.</strong></p>
