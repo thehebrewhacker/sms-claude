@@ -72,6 +72,22 @@ def credentials_for(user, is_owner):
     return None
 
 
+def email_owner(subject, body):
+    """Email the owner's own Gmail from itself, e.g. a feature request texted in.
+    Returns True if Gmail took it. Needs GMAIL_ADDRESS and GMAIL_APP_PASSWORD."""
+    if not (OWNER_GMAIL_ADDRESS and OWNER_GMAIL_APP_PASSWORD):
+        return False
+    msg = EmailMessage()
+    msg["From"] = OWNER_GMAIL_ADDRESS
+    msg["To"] = OWNER_GMAIL_ADDRESS
+    msg["Subject"] = subject
+    msg.set_content(body)
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as smtp:
+        smtp.login(OWNER_GMAIL_ADDRESS, clean_password(OWNER_GMAIL_APP_PASSWORD))
+        smtp.send_message(msg)
+    return True
+
+
 def check_login(address, password):
     """Try signing in, so a typo is caught on the web page instead of later by text."""
     conn = imaplib.IMAP4_SSL("imap.gmail.com", timeout=10)

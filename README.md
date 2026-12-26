@@ -33,6 +33,7 @@ Until a number is activated, Claude doesn't answer it.
 | `BAN +15551234567` | Blocks that number completely: its texts get no reply and its calls are rejected. `ADD` it again to undo. |
 | `LIST` | Shows active members. |
 | `WAITING` | Shows numbers that signed up but aren't activated yet. |
+| `FEATURE: your idea` | Emails a feature request to your own Gmail (`GMAIL_ADDRESS`) with the subject `Claude SMS feature request`, saying who sent it and when. Admins can use it too; members get "Only the owner and admins can send feature requests." |
 
 **On a phone call (operator only):** press 8 five times (`88888`) while Claude is listening (after it finishes talking). That opens the admin menu: 1 to add a number, 2 to ban one, 3 to hear your members, 4 to hear numbers waiting to join, star to go back to Claude. Type the number on the keypad and press pound; Claude reads it back and you press 1 to confirm. For anyone else, `88888` does nothing.
 

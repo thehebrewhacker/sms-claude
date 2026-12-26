@@ -13,6 +13,7 @@ The owner manages members by texting the service number:
   BAN +15551234567          block a number completely: no replies, calls rejected
   LIST                      see who's in
   WAITING                   see numbers that texted but aren't in yet
+  FEATURE: idea             email a feature request to the owner's Gmail (owner and admins)
 
 On a call, the owner can press 8 five times (88888) while Claude is listening to
 open a keypad admin menu: add, ban, or hear the member and waiting lists.
@@ -156,7 +157,13 @@ GUEST_HELP_TEXT = (
     "Msg frequency varies. Msg & data rates may apply. Reply STOP to opt out."
 )
 OWNER_HELP = ("Owner: ADD +15551234567 [name], REMOVE +15551234567, BAN +15551234567, LIST, WAITING. "
+              "FEATURE: your idea emails a feature request to the owner. "
               f"On a call, press {ADMIN_CODE} for the keypad admin menu.")
+# Feature requests texted in by the owner or an admin are emailed to the owner's Gmail with
+# this exact subject, so they're easy to find (search: subject:"Claude SMS feature request").
+FEATURE_SUBJECT = "Claude SMS feature request"
+# "feature: idea", "Feature request - idea", or just "feature" for how-to.
+FEATURE_RE = re.compile(r"^\s*feature(?:\s+request)?\s*(?:[:\-]\s*(.*)|$)", re.IGNORECASE | re.DOTALL)
 
 app = Flask(__name__)
 app.register_blueprint(pages)
@@ -317,6 +324,34 @@ def owner_command(body, our_number):
         return f"{phone} isn't a member."
     store.set_status(phone, "removed")
     return f"Removed {phone}. Their saved chats stay until they text DELETE MY DATA."
+
+
+def feature_request(phone, role, user, body):
+    """Handle "feature: ..." texts. Returns a reply, or None if the text isn't one."""
+    match = FEATURE_RE.match(body)
+    if not match:
+        return None
+    idea = (match.group(1) or "").strip()
+    if role not in MANAGERS:
+        return "Only the owner and admins can send feature requests."
+    if not idea:
+        return "Text FEATURE: and your idea, like \"feature: let it set reminders\"."
+    if not allow("feature-request", 30):
+        return "That's a lot of feature requests today. Try again tomorrow."
+    name = (user or {}).get("name") or ""
+    who = f"{name} ({phone})" if name else phone
+    when = datetime.now(ZoneInfo(TIMEZONE)).strftime("%b %-d, %Y %-I:%M %p")
+    text = (f"Feature request texted to {SERVICE_NAME}.\n\n"
+            f"Request: {idea[:2000]}\n\n"
+            f"From: {who}, {role}\nSent: {when} ({TIMEZONE})\n")
+    try:
+        sent = gmail.email_owner(FEATURE_SUBJECT, text)
+    except Exception as e:
+        app.logger.error("Couldn't email feature request: %s", e)
+        sent = False
+    if not sent:
+        return "Sorry, I couldn't send that feature request just now. Please try again later."
+    return "Got it. Your feature request was sent to the owner's email."
 
 
 def add_member(phone, name, our_number):
@@ -582,6 +617,10 @@ def sms():
         return twiml(HELP_TEXT)
     if role in MANAGERS and body:
         reply = owner_command(body, our_number)
+        if reply:
+            return twiml(reply)
+    if body:
+        reply = feature_request(phone, role, user, body)
         if reply:
             return twiml(reply)
     if upper in {"RESET", "NEW", "CLEAR"}:
