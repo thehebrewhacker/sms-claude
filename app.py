@@ -54,6 +54,7 @@ from twilio.twiml.voice_response import VoiceResponse
 import gmail
 import media
 import store
+import extras
 from pages import CONTACT_EMAIL, PAY_LINK, PRICE_TEXT, SERVICE_NAME, SMS_NUMBER, pages
 
 ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
@@ -111,7 +112,12 @@ WEB_SEARCH = os.environ.get("WEB_SEARCH", "on").lower() not in {"off", "no", "fa
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
 # Models that support the newer web search tool, which filters results before reading them.
 NEW_SEARCH_MODELS = ("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-                     "claude-sonnet-5", "claude-sonnet-4-6")
+                     "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5", "claude-fable", "claude-mythos")
+# Web searches and page reads allowed per answer.
+SEARCHES_PER_ANSWER = int(os.environ.get("SEARCHES_PER_ANSWER", "5"))
+PAGE_READS_PER_ANSWER = int(os.environ.get("PAGE_READS_PER_ANSWER", "3"))
+# Set CODE_EXECUTION=off to stop Claude running code for exact math (it adds a small charge).
+CODE_EXECUTION = os.environ.get("CODE_EXECUTION", "on").lower() not in {"off", "no", "false", "0"}
 
 # What the assistant calls itself in chats and calls. Each person can give it their own name.
 ASSISTANT_NAME = os.environ.get("ASSISTANT_NAME", "Flip Phone AI").strip() or "Flip Phone AI"
@@ -126,7 +132,9 @@ SYSTEM_PROMPT = (
     f"You are {ASSISTANT_NAME}, chatting with someone over text message (SMS). "
     "Keep replies short and conversational, ideally under 300 characters. "
     "Use plain text only: no markdown, bullet symbols, headers, or tables. "
-    "For anything current, like news, weather, scores, prices, or hours, search the web first."
+    "For anything current, like news, scores, prices, or hours, search the web first, and read the "
+    "best pages with web fetch when the snippets aren't enough. When they send a link, read it with "
+    "web fetch. For exact math or number crunching, run code instead of working it out in your head."
 )
 
 VOICE_SYSTEM_PROMPT = (
@@ -177,7 +185,8 @@ SMS_TERMS = "Msg frequency varies. Msg & data rates may apply. Reply HELP for he
 HELP_TEXT = (
     f"{SERVICE_NAME}: text anything to chat with {ASSISTANT_NAME}, an AI, or send a photo to ask about "
     "it. Ask for a diagram or chart and it can text one back. RESET starts fresh. MEMORY shows what "
-    "I remember, FORGET ALL clears it. CONNECT EMAIL links your Gmail. DELETE MY DATA erases "
+    "I remember, FORGET ALL clears it. CONNECT EMAIL links your Gmail, CONNECT CALENDAR your calendar. "
+    "DELETE MY DATA erases "
     f"everything.{SUPPORT_TEXT} Msg frequency varies. Msg & data rates may apply. Reply STOP to opt out."
 )
 # HELP from a number that isn't a member yet.
@@ -223,6 +232,40 @@ except Exception as e:  # The database may still be waking up; try again on the 
 @app.before_request
 def before():
     ensure_db()
+
+
+# ---------- reminders: a background loop texts them when they're due ----------
+
+def send_due_reminders():
+    now = time.time()
+    for r in store.due_reminders(now):
+        nxt = extras.next_time(r["due_at"], r["repeat"], r["tz"]) if r["repeat"] else None
+        if nxt:
+            # Skip ahead past times missed while the app was down, then claim this run.
+            while nxt <= now:
+                nxt = extras.next_time(nxt, r["repeat"], r["tz"])
+            if not store.advance_reminder(r["id"], r["due_at"], nxt):
+                continue
+        elif not store.claim_reminder(r["id"], now):
+            continue
+        role, _ = account(r["phone"])
+        if role is None or now - r["due_at"] > 6 * 3600:
+            continue  # no longer a member, or far too late to be useful
+        body = f"Reminder: {r['body']}"
+        if send_text(r["phone"], store.normalize_phone(SMS_NUMBER) or SMS_NUMBER, body):
+            store.save_message(r["phone"], "assistant", body)
+    store.clean_reminders(now - 7 * 86400)
+
+
+def reminder_loop():
+    while True:
+        try:
+            ensure_db()
+            send_due_reminders()
+        except Exception as e:
+            app.logger.error("Reminder check failed: %s", e)
+        time.sleep(20)
+
 
 
 # ---------- small rate limits (in memory, reset when the app restarts) ----------
@@ -594,6 +637,15 @@ def ban_number(phone):
     store.set_status(phone, "banned")
 
 
+def calendar_link(phone):
+    if not gmail.can_store_passwords():
+        return "Calendar connecting isn't set up yet (the owner needs to add SECRET_KEY)."
+    base = public_base()
+    token = store.new_link_token(phone, "calendar")
+    return (f"Open this link to connect your calendar, read-only (works once, for 15 minutes): "
+            f"{base}/calendar/{token}")
+
+
 def connect_link(phone):
     if not gmail.can_store_passwords():
         return "Email connecting isn't set up yet (the owner needs to add SECRET_KEY)."
@@ -606,8 +658,22 @@ def connect_link(phone):
 # ---------- Claude ----------
 
 def search_tool(model, max_uses):
-    version = "web_search_20260209" if model.startswith(NEW_SEARCH_MODELS) else "web_search_20250305"
-    return {"type": version, "name": "web_search", "max_uses": max_uses}
+    version = "web_search_20260318" if model.startswith(NEW_SEARCH_MODELS) else "web_search_20250305"
+    return {"type": version, "name": "web_search", "max_uses": max_uses,
+            "user_location": {"type": "approximate", "timezone": TIMEZONE}}
+
+
+def server_tools(model, searches, texting):
+    """Anthropic-run tools: web search, reading web pages, and (for texts) running code."""
+    if not WEB_SEARCH or not searches:
+        return []
+    new = model.startswith(NEW_SEARCH_MODELS)
+    tools = [search_tool(model, searches),
+             {"type": "web_fetch_20260318" if new else "web_fetch_20250910", "name": "web_fetch",
+              "max_uses": PAGE_READS_PER_ANSWER, "max_content_tokens": 20000}]
+    if texting and new and CODE_EXECUTION:
+        tools.append({"type": "code_execution_20260521", "name": "code_execution"})
+    return tools
 
 
 def remember(phone, note):
@@ -738,6 +804,13 @@ def make_picture(args, pictures):
 def run_tool(phone, creds, name, args, request_number, pictures=None, flag=None):
     if name == "send_picture" and pictures is not None:
         return make_picture(args, pictures)
+    if name in extras.TOOL_NAMES:
+        role, _ = account(phone)
+        try:
+            return extras.run_tool(phone, role, name, args, pictures, gmail.decrypt)
+        except Exception as e:
+            app.logger.exception("Tool %s failed: %s", name, e)
+            return f"The {name} tool hit an error. Tell them it didn't work this time."
     if name == FLAG_TOOL["name"]:
         return flag_person(flag) if flag else "Not needed."
     if any(t["name"] == name for t in MEMBER_TOOLS):
@@ -755,7 +828,7 @@ def run_tool(phone, creds, name, args, request_number, pictures=None, flag=None)
 
 
 def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_PROMPT,
-               max_tokens=1200, searches=3, pictures=None, flag=None):
+               max_tokens=1200, searches=SEARCHES_PER_ANSWER, pictures=None, flag=None):
     """Ask Claude for a reply. Pass a list as pictures to let Claude draw pictures for a text;
     the ones it makes are added to that list as {"id", "caption"}."""
     request_number = gmail.new_request()
@@ -766,8 +839,11 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
     system += NAME_PROMPT + MEMORY_PROMPT
     memory = user.get("memory", "")
     system += (" Your saved notes about this person:\n" + memory) if memory else " You have no saved notes yet."
-    tools = [search_tool(model, searches)] if WEB_SEARCH and searches else []
+    tools = server_tools(model, searches, texting=pictures is not None)
     tools += MEMORY_TOOLS
+    more_tools, more_prompt = extras.tools_for(phone, pictures is not None, pictures)
+    tools += more_tools
+    system += more_prompt
     if pictures is not None:
         tools.append(media.SEND_PICTURE_TOOL)
         system += media.PHOTO_PROMPT + media.PICTURE_PROMPT
@@ -784,14 +860,29 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
     messages = list(history)
     text = []
     cut_off = False
-    for _ in range(10):
-        response = client.messages.create(
-            model=model,
-            max_tokens=max_tokens,
-            system=system,
-            messages=messages,
-            tools=tools,
-        )
+    container = None
+    for _ in range(12):
+        try:
+            response = client.messages.create(
+                model=model,
+                max_tokens=max_tokens,
+                system=system,
+                messages=messages,
+                tools=tools,
+                **({"container": container} if container else {}),
+            )
+        except anthropic.BadRequestError as e:
+            # If a newer built-in tool isn't accepted, answer with plain web search rather than fail.
+            if container or not any(t.get("type") for t in tools if t.get("name") != "web_search"):
+                raise
+            app.logger.error("Built-in tools refused, retrying with basic search: %s", e)
+            tools = [t for t in tools if not t.get("type")]
+            if WEB_SEARCH and searches:
+                tools.insert(0, {"type": "web_search_20250305", "name": "web_search", "max_uses": searches})
+            continue
+        # Code runs in a container; keep using the same one for the rest of this answer.
+        if getattr(response, "container", None):
+            container = response.container.id
         messages.append({"role": "assistant", "content": response.content})
         text += [block.text for block in response.content if block.type == "text"]
         if response.stop_reason == "tool_use":
@@ -895,9 +986,15 @@ def sms():
             gmail.OWNER_GMAIL_ADDRESS else ""
         return twiml("Email disconnected. You can also delete the app password at "
                      "myaccount.google.com/apppasswords." + extra)
+    if upper in {"CONNECT CALENDAR", "CONNECT MY CALENDAR"}:
+        return twiml(calendar_link(phone))
+    if upper in {"DISCONNECT CALENDAR"}:
+        store.set_calendar(phone, "")
+        return twiml("Calendar disconnected. To fully cut off the old link, reset your calendar's "
+                     "secret address in Google Calendar settings.")
     if upper == "DELETE MY DATA":
         store.delete_user_data(phone)
-        return twiml("Deleted your chats, saved notes and email connection.")
+        return twiml("Deleted your chats, saved notes, reminders, lists, and email and calendar connections.")
 
     if role != "owner" and DAILY_LIMIT and \
             store.messages_since(phone, time.time() - 86400) >= DAILY_LIMIT:
@@ -915,13 +1012,51 @@ def sms():
     return twiml("")
 
 
-def user_turn(body, form):
+def voice_memos(phone, form):
+    """Turn any voice memos on a text into words. Returns (form without them, transcripts, notes)."""
+    try:
+        count = int(form.get("NumMedia", "0") or 0)
+    except ValueError:
+        count = 0
+    kept, transcripts, notes = [], [], []
+    for i in range(min(count, 10)):
+        url = form.get(f"MediaUrl{i}", "")
+        kind = (form.get(f"MediaContentType{i}", "") or "").lower()
+        if not kind.startswith("audio/"):
+            kept.append((url, kind))
+            continue
+        if not extras.can_transcribe():
+            notes.append("a voice memo (voice memos aren't turned on yet)")
+            continue
+        try:
+            text = extras.transcribe(phone, media._download(url, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN))
+        except Exception as e:
+            app.logger.warning("Couldn't transcribe voice memo (%s): %s", kind, type(e).__name__)
+            text = None
+        if text:
+            transcripts.append(text)
+        else:
+            notes.append("a voice memo I couldn't make out")
+    new_form = {"NumMedia": str(len(kept))}
+    for i, (url, kind) in enumerate(kept):
+        new_form[f"MediaUrl{i}"], new_form[f"MediaContentType{i}"] = url, kind
+    return new_form, transcripts, notes
+
+
+def user_turn(body, form, phone=""):
     """What the person sent, as Claude message content, plus how to save it in the history.
     Returns (content, saved_text), or (None, reply) if there's nothing Claude can use."""
     if not media.has_media(form):
         return body, body
+    form, transcripts, memo_notes = voice_memos(phone, form)
+    if transcripts:
+        memo = "\n".join(f"[Voice memo, transcribed: {t}]" for t in transcripts)
+        body = (body + "\n" if body else "") + memo
+    if not media.has_media(form) and not memo_notes:
+        return body, body
     photos, skipped = media.incoming_media(form, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN,
                                            log=app.logger.warning)
+    skipped = memo_notes + skipped
     if not photos and not body:
         what = ", ".join(skipped) or "that"
         return None, (f"Sorry, I can't open {what}. I can read photos and text, so send a picture "
@@ -940,7 +1075,7 @@ def user_turn(body, form):
 def answer_text(phone, user, role, body, form=None, base="", our_number=""):
     """Returns (reply text, list of picture URLs to attach)."""
     flag = new_flag(phone, role, our_number, body)
-    content, saved = user_turn(body, form or {})
+    content, saved = user_turn(body, form or {}, phone)
     if content is None:
         return saved, []
     history = store.load_history(phone, HISTORY_TURNS) + [{"role": "user", "content": content}]
@@ -1243,3 +1378,8 @@ def voice_admin_confirm():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
+
+
+# Start the reminder loop once everything above is defined.
+if TWILIO_ACCOUNT_SID and SMS_NUMBER and os.environ.get("REMINDERS", "on").lower() not in {"off", "0", "no"}:
+    threading.Thread(target=reminder_loop, daemon=True, name="reminders").start()

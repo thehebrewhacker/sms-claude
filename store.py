@@ -58,6 +58,36 @@ SCHEMA = [
         content_type TEXT NOT NULL,
         expires_at DOUBLE PRECISION NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS reminders (
+        id {serial},
+        phone TEXT NOT NULL,
+        due_at DOUBLE PRECISION NOT NULL,
+        body TEXT NOT NULL,
+        repeat TEXT NOT NULL DEFAULT '',
+        tz TEXT NOT NULL DEFAULT '',
+        created_at DOUBLE PRECISION NOT NULL,
+        sent_at DOUBLE PRECISION NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS reminders_due ON reminders (sent_at, due_at)",
+    """CREATE TABLE IF NOT EXISTS lists (
+        phone TEXT NOT NULL,
+        name TEXT NOT NULL,
+        items TEXT NOT NULL DEFAULT '',
+        updated_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (phone, name)
+    )""",
+    """CREATE TABLE IF NOT EXISTS calendars (
+        phone TEXT PRIMARY KEY,
+        secret TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS usage_counts (
+        phone TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        day TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (phone, kind, day)
+    )""",
     """CREATE TABLE IF NOT EXISTS admins (
         phone TEXT PRIMARY KEY,
         added_by TEXT NOT NULL DEFAULT '',
@@ -171,6 +201,9 @@ def delete_user_data(phone):
     _run("DELETE FROM messages WHERE phone = ? OR phone LIKE ?", (phone, f"call:{phone}:%"))
     _run("DELETE FROM link_tokens WHERE phone = ?", (phone,))
     _run("UPDATE users SET memory = '', gmail_address = '', gmail_secret = '' WHERE phone = ?", (phone,))
+    _run("DELETE FROM reminders WHERE phone = ?", (phone,))
+    _run("DELETE FROM lists WHERE phone = ?", (phone,))
+    _run("DELETE FROM calendars WHERE phone = ?", (phone,))
 
 
 # ---------- admins added by text (on top of the ADMIN_NUMBERS setting) ----------
@@ -270,3 +303,104 @@ def get_media(media_id):
     if not row or row[2] < time.time():
         return None
     return bytes(row[0]), row[1]
+
+
+# ---------- reminders ----------
+
+MAX_REMINDERS = 25
+
+
+def add_reminder(phone, due_at, body, repeat="", tz=""):
+    row = _run("SELECT COUNT(*) FROM reminders WHERE phone = ? AND sent_at = 0", (phone,), "one")
+    if row and row[0] >= MAX_REMINDERS:
+        return None
+    row = _run("INSERT INTO reminders (phone, due_at, body, repeat, tz, created_at) "
+               "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+               (phone, due_at, body, repeat, tz, time.time()), "one")
+    return row[0] if row else None
+
+
+def list_reminders(phone):
+    rows = _run("SELECT id, due_at, body, repeat, tz FROM reminders WHERE phone = ? AND sent_at = 0 "
+                "ORDER BY due_at", (phone,), "all")
+    return [dict(zip(("id", "due_at", "body", "repeat", "tz"), r)) for r in rows]
+
+
+def cancel_reminder(phone, reminder_id):
+    return _run("DELETE FROM reminders WHERE phone = ? AND id = ? AND sent_at = 0", (phone, reminder_id))
+
+
+def due_reminders(now):
+    rows = _run("SELECT id, phone, due_at, body, repeat, tz FROM reminders WHERE sent_at = 0 AND due_at <= ? "
+                "ORDER BY due_at LIMIT 50", (now,), "all")
+    return [dict(zip(("id", "phone", "due_at", "body", "repeat", "tz"), r)) for r in rows]
+
+
+def claim_reminder(reminder_id, now):
+    """Mark a reminder sent. Returns True only for the one caller that got it first."""
+    return _run("UPDATE reminders SET sent_at = ? WHERE id = ? AND sent_at = 0", (now, reminder_id)) == 1
+
+
+def advance_reminder(reminder_id, old_due, new_due):
+    """Move a repeating reminder to its next time. True only for the caller that moved it."""
+    return _run("UPDATE reminders SET due_at = ? WHERE id = ? AND due_at = ? AND sent_at = 0",
+                (new_due, reminder_id, old_due)) == 1
+
+
+def clean_reminders(before):
+    _run("DELETE FROM reminders WHERE sent_at > 0 AND sent_at < ?", (before,))
+
+
+# ---------- lists ----------
+
+MAX_LISTS = 20
+
+
+def get_list(phone, name):
+    row = _run("SELECT items FROM lists WHERE phone = ? AND name = ?", (phone, name), "one")
+    return [i for i in row[0].split("\n") if i] if row else None
+
+
+def list_names(phone):
+    rows = _run("SELECT name, items FROM lists WHERE phone = ? ORDER BY updated_at DESC", (phone,), "all")
+    return [(r[0], len([i for i in r[1].split("\n") if i])) for r in rows]
+
+
+def save_list(phone, name, items):
+    if get_list(phone, name) is None and len(list_names(phone)) >= MAX_LISTS:
+        return False
+    _run("INSERT INTO lists (phone, name, items, updated_at) VALUES (?, ?, ?, ?) "
+         "ON CONFLICT (phone, name) DO UPDATE SET items = excluded.items, updated_at = excluded.updated_at",
+         (phone, name, "\n".join(items), time.time()))
+    return True
+
+
+def delete_list(phone, name):
+    return _run("DELETE FROM lists WHERE phone = ? AND name = ?", (phone, name))
+
+
+# ---------- calendar links (the secret iCal address, encrypted) ----------
+
+def set_calendar(phone, secret):
+    if secret:
+        _run("INSERT INTO calendars (phone, secret, created_at) VALUES (?, ?, ?) "
+             "ON CONFLICT (phone) DO UPDATE SET secret = excluded.secret", (phone, secret, time.time()))
+    else:
+        _run("DELETE FROM calendars WHERE phone = ?", (phone,))
+
+
+def get_calendar(phone):
+    row = _run("SELECT secret FROM calendars WHERE phone = ?", (phone,), "one")
+    return row[0] if row else ""
+
+
+# ---------- daily counts (for features that cost money, like real images) ----------
+
+def bump_usage(phone, kind, day, limit):
+    """Count one use today. Returns False (and counts nothing) once today's limit is reached."""
+    row = _run("SELECT count FROM usage_counts WHERE phone = ? AND kind = ? AND day = ?", (phone, kind, day), "one")
+    if row and limit and row[0] >= limit:
+        return False
+    _run("INSERT INTO usage_counts (phone, kind, day, count) VALUES (?, ?, ?, 1) "
+         "ON CONFLICT (phone, kind, day) DO UPDATE SET count = usage_counts.count + 1", (phone, kind, day))
+    return True
