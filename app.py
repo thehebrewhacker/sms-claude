@@ -308,7 +308,9 @@ def send_text(to, from_, body, media_urls=None):
         twilio.messages.create(to=to, from_=from_, body=body[:MAX_SMS_CHARS])
         return True
     except Exception as e:
-        app.logger.error("Couldn't send text: %s", e)
+        # Name the number by its last 4 digits, so a failed alert can be traced. A number that
+        # texted STOP stays blocked by the carrier until it texts START.
+        app.logger.error("Couldn't send text to ...%s: %s", (to or "")[-4:], e)
         return False
 
 
@@ -433,7 +435,7 @@ def stranger_reply(phone, body, our_number, user):
     if new:
         user = store.ensure_user(phone, "pending")
         if allow("owner-notice", 20):
-            for manager in ([OWNER_NUMBER] if OWNER_NUMBER else []) + ADMIN_NUMBERS:
+            for manager in alert_numbers(skip=phone):
                 send_text(manager, our_number,
                           f"New number {phone} texted {SERVICE_NAME}: \"{body[:80]}\". "
                           f"Reply ADD {phone} to let them in.")
