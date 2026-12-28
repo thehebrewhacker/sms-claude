@@ -401,10 +401,11 @@ def test_alerts(requester, our_number):
 
 
 def alert_numbers(skip=()):
-    """Who gets heads-up texts: the owner's first number and every permanent admin. Admins added
+    """Who gets heads-up texts: every owner number and every permanent admin. Admins added
     by text only get them once they've texted the service themselves (that's their opt-in)."""
     texted_admins = [p for p, _ in store.list_admins() if (store.get_user(p) or {}).get("last_seen")]
-    numbers = ([OWNER_NUMBER] if OWNER_NUMBER else []) + ADMIN_NUMBERS + texted_admins
+    # All owner numbers, not just the first: a second owner phone was being left out.
+    numbers = list(OWNER_NUMBERS) + ADMIN_NUMBERS + texted_admins
     skip = {skip} if isinstance(skip, str) else set(skip or ())
     seen = []
     for n in numbers:
