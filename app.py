@@ -196,6 +196,7 @@ GUEST_HELP_TEXT = (
 )
 OWNER_HELP = ("Admin: ADD +15551234567 [name], REMOVE +15551234567, BAN +15551234567, LIST, WAITING. "
               "ADMIN +15551234567 makes an admin, UNADMIN +15551234567 takes it away, ADMINS lists them. "
+              "TEST ALERT checks that join alerts reach every admin phone. "
               "FEATURE: your idea emails a feature request to the owner. "
               f"On a call, press {ADMIN_CODE} for the keypad admin menu.")
 # Feature requests texted in by the owner or an admin are emailed to the owner's Gmail with
@@ -208,6 +209,10 @@ app = Flask(__name__)
 app.register_blueprint(pages)
 # Remove all whitespace from the key: a space or line break picked up while pasting it
 # makes every request fail with "Connection error". Real keys never contain whitespace.
+# Show info lines (like which phones got a join alert) in Render's logs.
+import logging
+app.logger.setLevel(logging.INFO)
+
 client = anthropic.Anthropic(api_key="".join(os.environ.get("ANTHROPIC_API_KEY", "").split()), timeout=180)
 
 _db_ready = False
@@ -348,13 +353,51 @@ def send_text(to, from_, body, media_urls=None):
             app.logger.error("Couldn't send picture text, sending words only: %s", e)
             body += " (I tried to send a picture too, but it didn't go through.)"
     try:
-        twilio.messages.create(to=to, from_=from_, body=body[:MAX_SMS_CHARS])
-        return True
+        msg = twilio.messages.create(to=to, from_=from_, body=body[:MAX_SMS_CHARS])
+        return msg.sid or True
     except Exception as e:
         # Name the number by its last 4 digits, so a failed alert can be traced. A number that
         # texted STOP stays blocked by the carrier until it texts START.
         app.logger.error("Couldn't send text to ...%s: %s", (to or "")[-4:], e)
         return False
+
+
+# What Twilio's delivery error codes mean, in plain words, for TEST ALERT's report.
+DELIVERY_ERRORS = {
+    "21610": "that phone texted STOP, so it must text START to this number",
+    "30003": "the phone was off or out of service",
+    "30004": "the phone or its carrier is blocking texts from this number",
+    "30005": "the carrier says that number doesn't exist",
+    "30006": "that number can't get texts (it may be a landline)",
+    "30007": "the carrier filtered it as spam",
+    "30008": "the carrier didn't say why",
+    "30032": "toll-free texting isn't turned on for this number",
+}
+
+
+def test_alerts(requester, our_number):
+    """Send a test heads-up to everyone who gets join alerts, then report what Twilio says."""
+    sent = {}
+    for number in alert_numbers():
+        sid = send_text(number, our_number, f"{SERVICE_NAME}: test alert. Join alerts will come to this phone.")
+        sent[number] = sid
+    time.sleep(40)
+    twilio = TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
+    lines = []
+    for number, sid in sent.items():
+        if not sid:
+            lines.append(f"...{number[-4:]}: Twilio refused it (see logs; often a STOP on that phone)")
+            continue
+        try:
+            msg = twilio.messages(sid).fetch() if isinstance(sid, str) else None
+            status = msg.status if msg else "sent"
+            code = str(msg.error_code or "") if msg else ""
+        except Exception:
+            status, code = "unknown", ""
+        why = f": {DELIVERY_ERRORS.get(code, 'error ' + code)}" if code else ""
+        lines.append(f"...{number[-4:]}: {status}{why}")
+        app.logger.info("Test alert to ...%s: %s %s", number[-4:], status, code)
+    send_text(requester, our_number, "Test alert results:\n" + "\n".join(lines))
 
 
 def alert_numbers(skip=()):
@@ -479,9 +522,12 @@ def stranger_reply(phone, body, our_number, user):
         user = store.ensure_user(phone, "pending")
         if allow("owner-notice", 20):
             for manager in alert_numbers(skip=phone):
-                send_text(manager, our_number,
-                          f"New number {phone} texted {SERVICE_NAME}: \"{body[:80]}\". "
-                          f"Reply ADD {phone} to let them in.")
+                ok = send_text(manager, our_number,
+                               f"New number {phone} texted {SERVICE_NAME}: \"{body[:80]}\". "
+                               f"Reply ADD {phone} to let them in.")
+                app.logger.info("Join alert to ...%s: %s", manager[-4:], "sent" if ok else "failed")
+        else:
+            app.logger.info("Number ...%s texted again while waiting; no new join alert", phone[-4:])
     store.touch(phone)
     if time.time() - (user.get("last_notice") or 0) < 86400 or not allow("stranger-reply", 200):
         return ""
@@ -510,6 +556,12 @@ def owner_command(body, our_number, role="owner", actor=None):
     command = words[0].upper() if words else ""
     if command == "ADMINS" and len(words) == 1:
         return admin_list()
+    if body.strip().upper() in {"TEST ALERT", "TEST ALERTS"}:
+        if not TWILIO_ACCOUNT_SID:
+            return "Test alerts need TWILIO_ACCOUNT_SID in Render."
+        threading.Thread(target=test_alerts, args=(actor or OWNER_NUMBER, our_number), daemon=True).start()
+        return ("Sending a test alert to everyone who gets join alerts. I'll text you what happened "
+                "to each one in about a minute.")
     if command == "LIST" and len(words) == 1:
         members = store.list_users("active")
         others = [(p, n) for p, n in members if p not in OWNER_NUMBERS]
