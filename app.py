@@ -827,16 +827,72 @@ def run_tool(phone, creds, name, args, request_number, pictures=None, flag=None)
     return f"Unknown tool {name}."
 
 
+HISTORY_NOTE_PROMPT = (
+    " Some of your earlier replies in this chat end with a line in square brackets, like "
+    "[Searched the web for: ...] or [Used tools: ...]. The app adds those lines to record what you "
+    "really did on that turn, so trust them: if one shows you searched, you did search, and the facts "
+    "in that reply came from it. Never say you didn't look something up when a note shows you did. "
+    "Never write lines like that yourself; the app adds them."
+)
+
+
+def describe_tools(content, notes):
+    """Add a short record of the searches, page reads and tools used in one response to notes.
+    Only the reply's text is saved in the history, so without this the next text has no sign
+    that a search ever happened, and Claude may say it never looked anything up."""
+    for block in content:
+        kind = getattr(block, "type", "")
+        name = getattr(block, "name", "")
+        args = getattr(block, "input", None) or {}
+        if not isinstance(args, dict):
+            args = {}
+        if kind == "server_tool_use" and name == "web_search" and args.get("query"):
+            notes["searches"].append(str(args["query"])[:100])
+        elif kind == "server_tool_use" and name == "web_fetch" and args.get("url"):
+            notes["pages"].append(str(args["url"])[:150])
+        elif kind == "web_search_tool_result":
+            results = getattr(block, "content", None)
+            if isinstance(results, list):
+                for r in results[:3]:
+                    url = getattr(r, "url", "")
+                    if url:
+                        notes["sources"].append(url[:150])
+        elif kind in ("server_tool_use", "tool_use") and name:
+            notes["tools"].append(name)
+
+
+def history_note(notes):
+    """One bracketed line for the saved history, or "" if no tools were used."""
+    parts = []
+    if notes["searches"]:
+        parts.append("Searched the web for: " + "; ".join(dict.fromkeys(notes["searches"])))
+    sources = list(dict.fromkeys(notes["sources"] + notes["pages"]))[:5]
+    if sources:
+        parts.append("Sources: " + ", ".join(sources))
+    tools = [t for t in dict.fromkeys(notes["tools"]) if t not in ("web_search", "web_fetch")]
+    if tools:
+        parts.append("Used tools: " + ", ".join(tools))
+    return ("[" + ". ".join(parts) + "]") if parts else ""
+
+
+def strip_history_notes(reply):
+    """Drop any copy of the app's bracketed notes that Claude wrote into its own reply."""
+    kept = [line for line in reply.split("\n")
+            if not re.match(r"\s*\[(Searched the web for|Sources|Used tools):", line)]
+    return "\n".join(kept).strip()
+
+
 def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_PROMPT,
-               max_tokens=1200, searches=SEARCHES_PER_ANSWER, pictures=None, flag=None):
+               max_tokens=1200, searches=SEARCHES_PER_ANSWER, pictures=None, flag=None, tool_notes=None):
     """Ask Claude for a reply. Pass a list as pictures to let Claude draw pictures for a text;
-    the ones it makes are added to that list as {"id", "caption"}."""
+    the ones it makes are added to that list as {"id", "caption"}. Pass a list as tool_notes to
+    get back a one-line record of the searches and tools used, for saving with the reply."""
     request_number = gmail.new_request()
     now = datetime.now(ZoneInfo(TIMEZONE))
     system = f"{system} Right now it is {now:%A, %B %-d, %Y, %-I:%M %p} ({TIMEZONE})."
     if user.get("name"):
         system += f" This person's name is {user['name']}."
-    system += NAME_PROMPT + MEMORY_PROMPT
+    system += NAME_PROMPT + MEMORY_PROMPT + HISTORY_NOTE_PROMPT
     memory = user.get("memory", "")
     system += (" Your saved notes about this person:\n" + memory) if memory else " You have no saved notes yet."
     tools = server_tools(model, searches, texting=pictures is not None)
@@ -861,6 +917,7 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
     text = []
     cut_off = False
     container = None
+    notes = {"searches": [], "pages": [], "sources": [], "tools": []}
     for _ in range(12):
         try:
             response = client.messages.create(
@@ -884,6 +941,7 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
         if getattr(response, "container", None):
             container = response.container.id
         messages.append({"role": "assistant", "content": response.content})
+        describe_tools(response.content, notes)
         text += [block.text for block in response.content if block.type == "text"]
         if response.stop_reason == "tool_use":
             # Claude asked to use memory or Gmail: run it and hand back the results.
@@ -898,7 +956,11 @@ def ask_claude(phone, user, role, history, model=ANTHROPIC_MODEL, system=SYSTEM_
         elif response.stop_reason != "pause_turn":
             cut_off = response.stop_reason == "max_tokens"
             break
-    reply = "".join(text).strip()
+    reply = strip_history_notes("".join(text))
+    if tool_notes is not None:
+        note = history_note(notes)
+        if note:
+            tool_notes.append(note)
     if reply or pictures:
         return reply
     if cut_off:
@@ -1079,14 +1141,16 @@ def answer_text(phone, user, role, body, form=None, base="", our_number=""):
     if content is None:
         return saved, []
     history = store.load_history(phone, HISTORY_TURNS) + [{"role": "user", "content": content}]
-    pictures = []
+    pictures, tool_notes = [], []
     try:
         # Drawings are written as SVG, which needs far more room than a text reply.
-        reply = ask_claude(phone, user, role, history, max_tokens=8000, pictures=pictures, flag=flag)
+        reply = ask_claude(phone, user, role, history, max_tokens=8000, pictures=pictures, flag=flag,
+                           tool_notes=tool_notes)
     except anthropic.APIError as e:
         app.logger.error("Claude API error: %s (cause: %s)", e, type(e.__cause__).__name__)
         return "Sorry, I couldn't reach Claude just now. Please try again in a minute.", []
     saved_reply = reply + "".join(f"\n[sent a picture: {p['caption']}]" for p in pictures)
+    saved_reply += "".join(f"\n{n}" for n in tool_notes)
     store.save_message(phone, "user", saved)
     store.save_message(phone, "assistant", saved_reply.strip())
     store.prune_history(phone, max(HISTORY_TURNS * 2, DAILY_LIMIT * 2) + 10)
@@ -1212,10 +1276,12 @@ def answer_call(caller, user, role, call, said, job, our_number=""):
     history = store.load_history(key, HISTORY_TURNS) + [{"role": "user", "content": said}]
     try:
         flag = new_flag(caller, role, our_number, said)
+        tool_notes = []
         job["reply"] = ask_claude(caller, user, role, history, model=VOICE_MODEL,
-                                  system=VOICE_SYSTEM_PROMPT, max_tokens=800, flag=flag)
+                                  system=VOICE_SYSTEM_PROMPT, max_tokens=800, flag=flag,
+                                  tool_notes=tool_notes)
         store.save_message(key, "user", said)
-        store.save_message(key, "assistant", job["reply"])
+        store.save_message(key, "assistant", (job["reply"] + "".join(f"\n{n}" for n in tool_notes)).strip())
     except anthropic.APIError as e:
         app.logger.error("Claude API error: %s (cause: %s)", e, type(e.__cause__).__name__)
     except Exception as e:
